@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { Audio } from 'expo-av';
+import { Platform } from 'react-native';
 import { Frequency, TimerState } from '../types';
 import { FREQUENCIES } from '../constants';
 
@@ -23,6 +24,67 @@ interface AppContextType {
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
+const createAudioContext = (): any => {
+  if (typeof window !== 'undefined' && window.AudioContext) {
+    return new (window.AudioContext || (window as any).webkitAudioContext)();
+  }
+  return null;
+};
+
+const generateSineWaveBase64 = (frequency: number, duration: number): string => {
+  const sampleRate = 44100;
+  const numSamples = sampleRate * duration;
+  const samples = new Int16Array(numSamples);
+  
+  for (let i = 0; i < numSamples; i++) {
+    const sample = Math.sin(2 * Math.PI * frequency * i / sampleRate);
+    samples[i] = Math.floor(sample * 16000);
+  }
+  
+  const wavBuffer = createWavBuffer(samples, sampleRate);
+  return arrayBufferToBase64(wavBuffer);
+};
+
+const createWavBuffer = (samples: Int16Array, sampleRate: number): ArrayBuffer => {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  
+  const writeString = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+  
+  writeString(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeString(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+  
+  for (let i = 0; i < samples.length; i++) {
+    view.setInt16(44 + i * 2, samples[i], true);
+  }
+  
+  return buffer;
+};
+
+const arrayBufferToBase64 = (buffer: ArrayBuffer): string => {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+};
+
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentFrequency, setCurrentFrequencyState] = useState<Frequency | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -36,11 +98,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [currentFrequencies, setCurrentFrequencies] = useState<Frequency[]>([]);
   
   const soundRef = useRef<Audio.Sound | null>(null);
+  const audioContextRef = useRef<any>(null);
   const oscillatorRef = useRef<any>(null);
+  const gainNodeRef = useRef<any>(null);
   const timerIntervalRef = useRef<NodeJS.Timeout | null>(null);
+
+  useEffect(() => {
+    const initAudio = async () => {
+      try {
+        await Audio.setAudioModeAsync({
+          playsInSilentModeIOS: true,
+          staysActiveInBackground: true,
+          shouldDuckAndroid: true,
+        });
+      } catch (error) {
+        console.log('Audio mode error:', error);
+      }
+    };
+    initAudio();
+  }, []);
 
   const stopCurrentSound = useCallback(async () => {
     try {
+      if (oscillatorRef.current) {
+        oscillatorRef.current.stop();
+        oscillatorRef.current.disconnect();
+        oscillatorRef.current = null;
+      }
+      if (gainNodeRef.current) {
+        gainNodeRef.current.disconnect();
+        gainNodeRef.current = null;
+      }
       if (soundRef.current) {
         await soundRef.current.stopAsync();
         await soundRef.current.unloadAsync();
@@ -51,85 +139,100 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  const generateTone = async (hz: number, vol: number) => {
+  const generateToneWeb = useCallback((hz: number, vol: number) => {
+    try {
+      stopCurrentSound();
+      
+      if (!audioContextRef.current) {
+        audioContextRef.current = createAudioContext();
+      }
+      
+      const ctx = audioContextRef.current;
+      if (ctx.state === 'suspended') {
+        ctx.resume();
+      }
+      
+      const oscillator = ctx.createOscillator();
+      const gainNode = ctx.createGain();
+      
+      oscillator.type = 'sine';
+      oscillator.frequency.setValueAtTime(hz, ctx.currentTime);
+      gainNode.gain.setValueAtTime(vol, ctx.currentTime);
+      
+      oscillator.connect(gainNode);
+      gainNode.connect(ctx.destination);
+      oscillator.start();
+      
+      oscillatorRef.current = oscillator;
+      gainNodeRef.current = gainNode;
+    } catch (error) {
+      console.log('Web audio error:', error);
+    }
+  }, [stopCurrentSound]);
+
+  const generateToneNative = useCallback(async (hz: number, vol: number) => {
     try {
       await stopCurrentSound();
       
+      const base64Audio = generateSineWaveBase64(hz, 2);
+      const uri = `data:audio/wav;base64,${base64Audio}`;
+      
       const { sound } = await Audio.Sound.createAsync(
-        { uri: generateSineWaveUri(hz, 2) },
-        { shouldPlay: true, isLooping: true, volume: vol }
+        { uri },
+        { shouldPlay: false, isLooping: true, volume: vol }
       );
       
       soundRef.current = sound;
+      await sound.playAsync();
     } catch (error) {
-      console.log('Error generating tone:', error);
+      console.log('Native audio error:', error);
     }
-  };
-
-  const generateSineWaveUri = (frequency: number, duration: number): string => {
-    const sampleRate = 44100;
-    const numSamples = sampleRate * duration;
-    const buffer = new ArrayBuffer(44 + numSamples * 2);
-    const view = new DataView(buffer);
-    
-    const writeString = (offset: number, str: string) => {
-      for (let i = 0; i < str.length; i++) {
-        view.setUint8(offset + i, str.charCodeAt(i));
-      }
-    };
-    
-    writeString(0, 'RIFF');
-    view.setUint32(4, 36 + numSamples * 2, true);
-    writeString(8, 'WAVE');
-    writeString(12, 'fmt ');
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 2, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    writeString(36, 'data');
-    view.setUint32(40, numSamples * 2, true);
-    
-    for (let i = 0; i < numSamples; i++) {
-      const sample = Math.sin(2 * Math.PI * frequency * i / sampleRate);
-      view.setInt16(44 + i * 2, sample * 16000, true);
-    }
-    
-    const blob = new Blob([buffer], { type: 'audio/wav' });
-    return URL.createObjectURL(blob);
-  };
+  }, [stopCurrentSound]);
 
   const togglePlay = useCallback(async () => {
     if (isPlaying) {
-      if (soundRef.current) {
-        await soundRef.current.pauseAsync();
+      if (Platform.OS === 'web') {
+        if (oscillatorRef.current) {
+          oscillatorRef.current.stop();
+        }
+      } else {
+        if (soundRef.current) {
+          await soundRef.current.pauseAsync();
+        }
       }
       setIsPlaying(false);
     } else {
-      if (currentFrequency && soundRef.current) {
-        await soundRef.current.playAsync();
-        setIsPlaying(true);
-      } else if (currentFrequency) {
-        await generateTone(currentFrequency.hz, volume);
+      if (currentFrequency) {
+        if (Platform.OS === 'web') {
+          generateToneWeb(currentFrequency.hz, volume);
+        } else {
+          await generateToneNative(currentFrequency.hz, volume);
+        }
         setIsPlaying(true);
       }
     }
-  }, [isPlaying, currentFrequency, volume]);
+  }, [isPlaying, currentFrequency, volume, generateToneWeb, generateToneNative]);
 
   const setCurrentFrequency = useCallback((freq: Frequency) => {
     setCurrentFrequencyState(freq);
     setIsPlaying(false);
-    if (soundRef.current) {
-      generateTone(freq.hz, volume);
+    if (Platform.OS === 'web') {
+      if (isPlaying) {
+        generateToneWeb(freq.hz, volume);
+      }
+    } else {
+      if (isPlaying) {
+        generateToneNative(freq.hz, volume);
+      }
     }
-  }, [volume]);
+  }, [volume, isPlaying, generateToneWeb, generateToneNative]);
 
-  const setVolume = useCallback(async (vol: number) => {
+  const setVolume = useCallback((vol: number) => {
     setVolumeState(vol);
-    if (soundRef.current) {
-      await soundRef.current.setVolumeAsync(vol);
+    if (Platform.OS === 'web' && gainNodeRef.current) {
+      gainNodeRef.current.gain.setValueAtTime(vol, audioContextRef.current?.currentTime || 0);
+    } else if (soundRef.current) {
+      soundRef.current.setVolumeAsync(vol);
     }
   }, []);
 
